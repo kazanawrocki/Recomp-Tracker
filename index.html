@@ -1,0 +1,942 @@
+<!-- ... existing code ... -->
+      // 6. Ephemeral UI State & Toast / Modal Helpers
+      // =========================================================================
+      const uiState = {
+        activeTab: 'overview', // 'overview' | 'workouts' | 'nutrition' | 'stats'
+        selectedSplitDay: 'Chest',
+        workoutDate: getTodayISO(0),
+        workoutDuration: 50,
+        workoutIntensity: 'Moderate-High (1-2 RIR)',
+        workoutNotes: '',
+        editingWorkoutId: null,
+        draftEntries: [],
+        heatmapRange: '7d', // '7d' | '14d' | '30d' | 'all'
+        heatmapMetric: 'sets', // 'sets' | 'volume'
+        selectedMuscleId: 'chest',
+        liftChartRange: '30d', // '7d' | '14d' | '30d' | 'all'
+        liftChartMetric: 'topWeight', // 'topWeight' | 'est1rm' | 'volume'
+        selectedLiftExercise: '',
+        nutritionChartRange: '14d', // '7d' | '14d' | '30d' | 'all'
+        statsChartRange: '30d', // '7d' | '14d' | '30d' | 'all'
+        statsShowBodyFat: true,
+        mealDate: getTodayISO(0),
+        mealType: 'Lunch',
+        mealName: '',
+        mealCalories: '',
+        mealProtein: '',
+        mealCarbs: '',
+        mealFat: '',
+        statDate: getTodayISO(0),
+        statWeight: '',
+        statBodyFat: '',
+        statMuscleMass: '',
+        statHydration: '',
+        statWaist: '',
+        statNote: ''
+      };
+
+      let appState = loadState();
+<!-- ... existing code ... -->
+      function filterWorkoutsByRange(rangeKey) {
+        const today = getTodayISO(0);
+        if (rangeKey === 'all') return appState.workouts;
+        const daysMap = { '7d': -7, '14d': -14, '30d': -30 };
+        const offset = daysMap[rangeKey] ?? -7;
+        const cutoff = getTodayISO(offset);
+        return appState.workouts.filter((w) => w.date >= cutoff && w.date <= today);
+      }
+
+      function filterEntriesByRange(entries, rangeKey) {
+        const list = Array.isArray(entries) ? entries : [];
+        const today = getTodayISO(0);
+        if (rangeKey === 'all') {
+          return [...list].sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+        }
+        const daysMap = { '7d': -7, '14d': -14, '30d': -30 };
+        const offset = daysMap[rangeKey] ?? -30;
+        const cutoff = getTodayISO(offset);
+        return list
+          .filter((item) => item && typeof item.date === 'string' && item.date >= cutoff && item.date <= today)
+          .sort((a, b) => a.date.localeCompare(b.date));
+      }
+
+      function getLoggedExerciseNames() {
+        const namesSet = new Set();
+        for (const wk of appState.workouts) {
+          for (const entry of wk.entries || []) {
+            const clean = (entry.exerciseName || '').trim();
+            if (clean) namesSet.add(clean);
+          }
+        }
+        return Array.from(namesSet).sort((a, b) => a.localeCompare(b));
+      }
+
+      function computeLiftSeries(exerciseName, rangeKey, metric) {
+        const filteredWorkouts = filterWorkoutsByRange(rangeKey)
+          .slice()
+          .sort((a, b) => a.date.localeCompare(b.date));
+
+        const byDate = new Map();
+        for (const wk of filteredWorkouts) {
+          for (const entry of wk.entries || []) {
+            if ((entry.exerciseName || '').trim() !== exerciseName) continue;
+            const sets = Math.max(1, Number(entry.sets) || 1);
+            const avgReps = parseAverageReps(entry.reps);
+            const weight = Math.max(0, Number(entry.weightLbs) || 0);
+            const sessionVol = weight > 0
+              ? Math.round(sets * avgReps * weight)
+              : Math.round(sets * (avgReps > 1 ? avgReps : (Number(wk.durationMin) || 30)));
+            const est1RM = weight > 0
+              ? +(weight * (1 + Math.min(20, avgReps) / 30)).toFixed(1)
+              : sessionVol;
+
+            const existing = byDate.get(wk.date);
+            if (!existing) {
+              byDate.set(wk.date, {
+                date: wk.date,
+                topWeight: weight,
+                est1rm: est1RM,
+                volume: sessionVol,
+                detail: `${sets}×${entry.reps}${weight > 0 ? ` @ ${weight} lbs` : ''}`
+              });
+            } else {
+              existing.topWeight = Math.max(existing.topWeight, weight);
+              existing.est1rm = Math.max(existing.est1rm, est1RM);
+              existing.volume += sessionVol;
+              existing.detail += ` + ${sets}×${entry.reps}${weight > 0 ? ` @ ${weight}` : ''}`;
+            }
+          }
+        }
+
+        return Array.from(byDate.values()).map((pt) => {
+          const val = metric === 'est1rm'
+            ? pt.est1rm
+            : metric === 'volume'
+              ? pt.volume
+              : pt.topWeight;
+          return { ...pt, value: val };
+        });
+      }
+
+      function computeDailyNutritionSeries(rangeKey) {
+        const daysCount = rangeKey === '7d' ? 7 : rangeKey === '14d' ? 14 : rangeKey === '30d' ? 30 : null;
+        const mealByDate = new Map();
+        for (const m of appState.meals) {
+          if (!m || typeof m.date !== 'string') continue;
+          const prev = mealByDate.get(m.date) || { date: m.date, calories: 0, protein: 0, carbs: 0, fat: 0 };
+          prev.calories += Number(m.calories) || 0;
+          prev.protein += Number(m.protein) || 0;
+          prev.carbs += Number(m.carbs) || 0;
+          prev.fat += Number(m.fat) || 0;
+          mealByDate.set(m.date, prev);
+        }
+
+        let datesList = [];
+        if (daysCount) {
+          for (let i = -(daysCount - 1); i <= 0; i += 1) {
+            datesList.push(getTodayISO(i));
+          }
+        } else {
+          const allDates = Array.from(mealByDate.keys()).sort((a, b) => a.localeCompare(b));
+          if (!allDates.length) {
+            for (let i = -6; i <= 0; i += 1) datesList.push(getTodayISO(i));
+          } else {
+            datesList = allDates;
+          }
+        }
+
+        const series = datesList.map((d) => {
+          const row = mealByDate.get(d) || { date: d, calories: 0, protein: 0, carbs: 0, fat: 0 };
+          return { ...row };
+        });
+
+        // 7-day rolling average for calories
+        for (let i = 0; i < series.length; i += 1) {
+          const windowStart = Math.max(0, i - 6);
+          const slice = series.slice(windowStart, i + 1);
+          const avgCal = Math.round(slice.reduce((sum, item) => sum + item.calories, 0) / slice.length);
+          const avgPro = Math.round(slice.reduce((sum, item) => sum + item.protein, 0) / slice.length);
+          series[i].rollingCalAvg = avgCal;
+          series[i].rollingProAvg = avgPro;
+        }
+
+        return series;
+      }
+
+      function computeBodyStatsSeries(rangeKey) {
+        const sorted = filterEntriesByRange(getSortedBodyStats(), rangeKey);
+        return sorted.map((entry, idx) => {
+          const windowStart = Math.max(0, idx - 6);
+          const slice = sorted.slice(windowStart, idx + 1);
+          const rollingWeight = +(slice.reduce((acc, s) => acc + (Number(s.weight) || 0), 0) / slice.length).toFixed(1);
+          const rollingBf = +(slice.reduce((acc, s) => acc + (Number(s.bodyFat) || 0), 0) / slice.length).toFixed(1);
+          return {
+            ...entry,
+            weight: Number(entry.weight) || 0,
+            bodyFat: Number(entry.bodyFat) || 0,
+            rollingWeight,
+            rollingBf
+          };
+        });
+      }
+<!-- ... existing code ... -->
+      // =========================================================================
+      // 8. Interactive Responsive Inline SVG Charts (Lifts, Nutrition, Body Stats)
+      // =========================================================================
+      function formatTooltipBox(htmlContent) {
+        return `<div class="bg-slate-950/95 border border-slate-700/90 rounded-xl px-3 py-2 text-xs text-slate-200 shadow-xl pointer-events-none max-w-full">${htmlContent}</div>`;
+      }
+
+      function renderLiftProgressionChart(containerId) {
+        const container = document.getElementById(containerId);
+        if (!container) return;
+
+        const exercises = getLoggedExerciseNames();
+        if (!exercises.length) {
+          container.innerHTML = `
+            <div class="h-56 flex flex-col items-center justify-center text-slate-400 text-sm border border-dashed border-slate-800 rounded-xl p-4 text-center">
+              <p>No exercises logged yet to plot progression.</p>
+              <p class="text-xs text-slate-500 mt-1">Save a workout session above to track weight, estimated 1RM, and volume over time.</p>
+            </div>`;
+          return;
+        }
+
+        if (!uiState.selectedLiftExercise || !exercises.includes(uiState.selectedLiftExercise)) {
+          uiState.selectedLiftExercise = exercises[0];
+        }
+
+        const series = computeLiftSeries(uiState.selectedLiftExercise, uiState.liftChartRange, uiState.liftChartMetric);
+        if (!series.length) {
+          container.innerHTML = `
+            <div class="h-56 flex flex-col items-center justify-center text-slate-400 text-sm border border-dashed border-slate-800 rounded-xl p-4 text-center">
+              <p>No logged entries for <strong>${escapeHtml(uiState.selectedLiftExercise)}</strong> in this time window.</p>
+              <p class="text-xs text-slate-500 mt-1">Try switching the range filter or logging another session.</p>
+            </div>`;
+          return;
+        }
+
+        const metricLabelMap = {
+          topWeight: 'Top Weight (lbs)',
+          est1rm: 'Est. 1RM (lbs)',
+          volume: 'Session Volume (lbs)'
+        };
+        const unitSuffix = uiState.liftChartMetric === 'volume' ? ' lbs' : ' lbs';
+
+        const width = Math.max(300, container.clientWidth || 680);
+        const height = 240;
+        const padL = 48;
+        const padR = 18;
+        const padT = 20;
+        const padB = 34;
+        const plotW = Math.max(90, width - padL - padR);
+        const plotH = Math.max(70, height - padT - padB);
+
+        const vals = series.map((d) => Number(d.value) || 0);
+        const rawMin = Math.min(...vals);
+        const rawMax = Math.max(...vals);
+        const padVal = Math.max(5, (rawMax - rawMin) * 0.15);
+        const minV = Math.max(0, rawMin - padVal);
+        const maxV = Math.max(minV + 10, rawMax + padVal);
+        const spanV = Math.max(1, maxV - minV);
+
+        const xAt = (idx) => (series.length === 1 ? padL + plotW / 2 : padL + (idx / (series.length - 1)) * plotW);
+        const yAt = (v) => padT + plotH - ((v - minV) / spanV) * plotH;
+
+        const gridLines = [0, 0.25, 0.5, 0.75, 1].map((r) => {
+          const y = padT + plotH * (1 - r);
+          const tickVal = minV + spanV * r;
+          const label = tickVal >= 1000 ? `${(tickVal / 1000).toFixed(1)}k` : Math.round(tickVal);
+          return `
+            <line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + plotW}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3 3" />
+            <text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#94a3b8" font-size="10" class="tabular-nums">${label}</text>
+          `;
+        }).join('');
+
+        const step = Math.max(1, Math.ceil(series.length / 6));
+        const xLabels = series.map((pt, i) => {
+          if (i % step !== 0 && i !== series.length - 1) return '';
+          return `<text x="${xAt(i).toFixed(1)}" y="${height - 10}" text-anchor="middle" fill="#94a3b8" font-size="10">${formatDateShort(pt.date)}</text>`;
+        }).join('');
+
+        const lineCoords = series.map((pt, i) => `${xAt(i).toFixed(1)},${yAt(pt.value).toFixed(1)}`).join(' ');
+        const areaCoords = series.length > 1
+          ? `${padL},${padT + plotH} ${lineCoords} ${xAt(series.length - 1).toFixed(1)},${padT + plotH}`
+          : '';
+
+        const latestPt = series[series.length - 1];
+        const firstPt = series[0];
+        const deltaVal = +(latestPt.value - firstPt.value).toFixed(1);
+
+        const pointsMarkup = series.map((pt, i) => {
+          const cx = xAt(i).toFixed(1);
+          const cy = yAt(pt.value).toFixed(1);
+          const infoHtml = escapeHtml(
+            `${formatDateFull(pt.date)} • ${pt.value}${unitSuffix} (${pt.detail})`
+          );
+          return `
+            <g class="chart-point cursor-pointer" data-tooltip-text="${infoHtml}">
+              <circle cx="${cx}" cy="${cy}" r="11" fill="transparent" />
+              <circle cx="${cx}" cy="${cy}" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5" />
+            </g>
+          `;
+        }).join('');
+
+        container.innerHTML = `
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2 text-xs">
+            <span class="font-semibold text-sky-300 truncate">${escapeHtml(uiState.selectedLiftExercise)} — ${escapeHtml(metricLabelMap[uiState.liftChartMetric] || '')}</span>
+            <span class="tabular-nums text-slate-300 shrink-0">
+              Latest: <strong class="text-white">${latestPt.value}${unitSuffix}</strong>
+              <span class="${deltaVal >= 0 ? 'text-emerald-400' : 'text-amber-400'} ml-1">(${deltaVal >= 0 ? `+${deltaVal}` : deltaVal})</span>
+            </span>
+          </div>
+          <div id="${containerId}-tooltip" class="mb-2 min-h-[34px]">
+            ${formatTooltipBox(`<strong>${formatDateShort(latestPt.date)}:</strong> ${latestPt.value}${unitSuffix} • <span class="text-slate-400">${escapeHtml(latestPt.detail)}</span>`)}
+          </div>
+          <svg viewBox="0 0 ${width} ${height}" class="w-full h-auto overflow-visible select-none" role="img" aria-label="Lift progression chart">
+            ${gridLines}
+            ${xLabels}
+            ${areaCoords ? `<polygon points="${areaCoords}" fill="rgba(56, 189, 248, 0.12)" />` : ''}
+            ${series.length > 1 ? `<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${lineCoords}" />` : ''}
+            ${pointsMarkup}
+          </svg>
+        `;
+
+        bindChartTooltipInteractions(container, `${containerId}-tooltip`);
+      }
+
+      function renderNutritionIntakeChart(containerId) {
+        const container = document.getElementById(containerId);
+        if (!container) return;
+
+        const series = computeDailyNutritionSeries(uiState.nutritionChartRange);
+        const targetCal = Math.max(800, Number(appState.profile.calorieTarget) || 2150);
+        const targetPro = Math.max(40, Number(appState.profile.proteinTarget) || 150);
+
+        const width = Math.max(300, container.clientWidth || 680);
+        const height = 240;
+        const padL = 46;
+        const padR = 16;
+        const padT = 20;
+        const padB = 34;
+        const plotW = Math.max(90, width - padL - padR);
+        const plotH = Math.max(70, height - padT - padB);
+
+        const maxCal = Math.max(
+          targetCal * 1.15,
+          ...series.map((d) => Math.max(d.calories, d.rollingCalAvg || 0)),
+          500
+        );
+        const yAt = (cal) => padT + plotH - (Math.max(0, cal) / maxCal) * plotH;
+        const barSlotW = plotW / Math.max(1, series.length);
+        const barW = Math.max(4, Math.min(24, barSlotW * 0.58));
+
+        const gridLines = [0, 0.5, 1].map((r) => {
+          const y = padT + plotH * (1 - r);
+          const v = Math.round(maxCal * r);
+          return `
+            <line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + plotW}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3 3" />
+            <text x="${padL - 7}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#94a3b8" font-size="10" class="tabular-nums">${v}</text>
+          `;
+        }).join('');
+
+        const targetY = yAt(targetCal);
+        const targetLine = `
+          <line x1="${padL}" y1="${targetY.toFixed(1)}" x2="${padL + plotW}" y2="${targetY.toFixed(1)}" stroke="#34d399" stroke-width="1.5" stroke-dasharray="5 4" />
+          <text x="${padL + plotW - 2}" y="${Math.max(padT + 10, targetY - 4).toFixed(1)}" text-anchor="end" fill="#34d399" font-size="10" class="tabular-nums">Target ${targetCal} kcal</text>
+        `;
+
+        const step = Math.max(1, Math.ceil(series.length / 7));
+        const barsAndLabels = series.map((pt, idx) => {
+          const cx = padL + barSlotW * idx + barSlotW / 2;
+          const x = cx - barW / 2;
+          const barH = Math.max(2, ((pt.calories || 0) / maxCal) * plotH);
+          const y = padT + plotH - barH;
+          const hitProtein = pt.protein >= targetPro;
+          const barColor = pt.calories === 0
+            ? '#1e293b'
+            : hitProtein
+              ? '#0284c7'
+              : '#6366f1';
+
+          const xTick = (idx % step === 0 || idx === series.length - 1)
+            ? `<text x="${cx.toFixed(1)}" y="${height - 10}" text-anchor="middle" fill="#94a3b8" font-size="10">${formatDateShort(pt.date)}</text>`
+            : '';
+
+          const infoHtml = escapeHtml(
+            `${formatDateFull(pt.date)} • ${pt.calories} kcal (7d avg ${pt.rollingCalAvg} kcal) • ${pt.protein}g protein (target ${targetPro}g)`
+          );
+
+          return `
+            <g class="chart-point cursor-pointer" data-tooltip-text="${infoHtml}">
+              <rect x="${(cx - barSlotW / 2).toFixed(1)}" y="${padT}" width="${barSlotW.toFixed(1)}" height="${plotH}" fill="transparent" />
+              <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" rx="3" fill="${barColor}" />
+              ${xTick}
+            </g>
+          `;
+        }).join('');
+
+        const avgLineCoords = series
+          .map((pt, idx) => {
+            const cx = padL + barSlotW * idx + barSlotW / 2;
+            const cy = yAt(pt.rollingCalAvg || 0);
+            return `${cx.toFixed(1)},${cy.toFixed(1)}`;
+          })
+          .join(' ');
+
+        const latestDay = series[series.length - 1] || { date: getTodayISO(0), calories: 0, protein: 0, rollingCalAvg: 0 };
+        const avgCalAll = Math.round(series.reduce((s, d) => s + d.calories, 0) / Math.max(1, series.length));
+        const avgProAll = Math.round(series.reduce((s, d) => s + d.protein, 0) / Math.max(1, series.length));
+
+        container.innerHTML = `
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2 text-xs">
+            <div class="flex flex-wrap items-center gap-3">
+              <span class="inline-flex items-center gap-1.5 text-sky-400 font-medium"><span class="w-2.5 h-2.5 rounded-sm bg-sky-600"></span> Daily kcal</span>
+              <span class="inline-flex items-center gap-1.5 text-amber-300 font-medium"><span class="w-2.5 h-0.5 bg-amber-300"></span> 7d Avg</span>
+              <span class="inline-flex items-center gap-1.5 text-emerald-400 font-medium"><span class="w-2.5 h-0.5 bg-emerald-400"></span> Target</span>
+            </div>
+            <span class="text-slate-300 tabular-nums">Avg: <strong class="text-white">${avgCalAll} kcal</strong> • <strong class="text-emerald-400">${avgProAll}g P</strong></span>
+          </div>
+          <div id="${containerId}-tooltip" class="mb-2 min-h-[34px]">
+            ${formatTooltipBox(`<strong>${formatDateShort(latestDay.date)}:</strong> ${latestDay.calories} kcal • ${latestDay.protein}g protein • <span class="text-amber-300">7d avg ${latestDay.rollingCalAvg} kcal</span>`)}
+          </div>
+          <svg viewBox="0 0 ${width} ${height}" class="w-full h-auto overflow-visible select-none" role="img" aria-label="Daily caloric intake and protein chart">
+            ${gridLines}
+            ${barsAndLabels}
+            ${series.length > 1 ? `<polyline fill="none" stroke="#fbbf24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="${avgLineCoords}" />` : ''}
+            ${targetLine}
+          </svg>
+        `;
+
+        bindChartTooltipInteractions(container, `${containerId}-tooltip`);
+      }
+
+      function renderBodyWeightAndBfChart(containerId, entries) {
+        const container = document.getElementById(containerId);
+        if (!container) return;
+
+        const series = Array.isArray(entries) ? entries : [];
+        if (!series.length) {
+          container.innerHTML = `
+            <div class="h-56 flex flex-col items-center justify-center text-slate-400 text-sm border border-dashed border-slate-800 rounded-xl p-4 text-center">
+              <p>No Tanita body stat entries in this time range.</p>
+              <p class="text-xs text-slate-500 mt-1">Log a weight and body fat % check-in or switch to "All".</p>
+            </div>`;
+          return;
+        }
+
+        const showBf = Boolean(uiState.statsShowBodyFat);
+        const wMinGoal = Number(appState.profile.targetWeightMin) || 155;
+        const wMaxGoal = Number(appState.profile.targetWeightMax) || 160;
+        const bfGoal = Number(appState.profile.targetBodyFat) || 12;
+
+        const width = Math.max(300, container.clientWidth || 660);
+        const height = 250;
+        const padL = 44;
+        const padR = showBf ? 44 : 18;
+        const padT = 22;
+        const padB = 34;
+        const plotW = Math.max(90, width - padL - padR);
+        const plotH = Math.max(75, height - padT - padB);
+
+        const weights = series.map((e) => Number(e.weight) || 158);
+        const rollingWeights = series.map((e) => Number(e.rollingWeight) || Number(e.weight) || 158);
+        const minW = Math.min(...weights, ...rollingWeights, wMinGoal) - 0.8;
+        const maxW = Math.max(...weights, ...rollingWeights, wMaxGoal) + 0.8;
+        const rangeW = Math.max(1, maxW - minW);
+
+        const bfs = series.map((e) => Number(e.bodyFat) || 16);
+        const rollingBfs = series.map((e) => Number(e.rollingBf) || Number(e.bodyFat) || 16);
+        const minBF = Math.min(...bfs, ...rollingBfs, bfGoal) - 0.8;
+        const maxBF = Math.max(...bfs, ...rollingBfs, bfGoal) + 0.8;
+        const rangeBF = Math.max(1, maxBF - minBF);
+
+        const xAt = (idx) => (series.length === 1 ? padL + plotW / 2 : padL + (idx / (series.length - 1)) * plotW);
+        const yW = (w) => padT + plotH - ((w - minW) / rangeW) * plotH;
+        const yBF = (bf) => padT + plotH - ((bf - minBF) / rangeBF) * plotH;
+
+        // Goal band (155–160 lbs)
+        const bandTop = Math.max(padT, Math.min(padT + plotH, yW(wMaxGoal)));
+        const bandBot = Math.max(padT, Math.min(padT + plotH, yW(wMinGoal)));
+        const bandHeight = Math.max(2, bandBot - bandTop);
+        const goalBandHtml = `
+          <rect x="${padL}" y="${bandTop.toFixed(1)}" width="${plotW}" height="${bandHeight.toFixed(1)}" fill="rgba(56, 189, 248, 0.11)" />
+          <text x="${padL + 4}" y="${Math.max(padT + 10, bandTop + 11).toFixed(1)}" fill="#7dd3fc" font-size="9" class="tabular-nums">Goal ${wMinGoal}–${wMaxGoal} lbs</text>
+        `;
+
+        const grid = [0, 0.25, 0.5, 0.75, 1].map((r) => {
+          const y = padT + plotH * (1 - r);
+          const wLabel = (minW + rangeW * r).toFixed(1);
+          const bfLabel = (minBF + rangeBF * r).toFixed(1);
+          return `
+            <line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + plotW}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3 3" />
+            <text x="${padL - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#38bdf8" font-size="10" class="tabular-nums">${wLabel}</text>
+            ${showBf ? `<text x="${padL + plotW + 6}" y="${(y + 4).toFixed(1)}" text-anchor="start" fill="#34d399" font-size="10" class="tabular-nums">${bfLabel}%</text>` : ''}
+          `;
+        }).join('');
+
+        const bfTargetY = yBF(bfGoal);
+        const bfGoalMarker = showBf ? `
+          <line x1="${padL}" y1="${bfTargetY.toFixed(1)}" x2="${padL + plotW}" y2="${bfTargetY.toFixed(1)}" stroke="#10b981" stroke-width="1.2" stroke-dasharray="4 4" opacity="0.8" />
+          <text x="${padL + plotW - 2}" y="${Math.max(padT + 10, bfTargetY - 3).toFixed(1)}" text-anchor="end" fill="#6ee7b7" font-size="9" class="tabular-nums">${bfGoal}% BF goal</text>
+        ` : '';
+
+        const step = Math.max(1, Math.ceil(series.length / 6));
+        const xTicks = series.map((e, i) => {
+          if (i % step !== 0 && i !== series.length - 1) return '';
+          return `<text x="${xAt(i).toFixed(1)}" y="${height - 10}" text-anchor="middle" fill="#94a3b8" font-size="10">${formatDateShort(e.date)}</text>`;
+        }).join('');
+
+        const wRawCoords = series.map((e, i) => `${xAt(i).toFixed(1)},${yW(e.weight).toFixed(1)}`).join(' ');
+        const wRollCoords = series.map((e, i) => `${xAt(i).toFixed(1)},${yW(e.rollingWeight).toFixed(1)}`).join(' ');
+        const bfCoords = series.map((e, i) => `${xAt(i).toFixed(1)},${yBF(e.bodyFat).toFixed(1)}`).join(' ');
+
+        const pointsHtml = series.map((e, i) => {
+          const cx = xAt(i).toFixed(1);
+          const cyW = yW(e.weight).toFixed(1);
+          const cyBF = yBF(e.bodyFat).toFixed(1);
+          const infoHtml = escapeHtml(
+            `${formatDateFull(e.date)} • Weight ${e.weight.toFixed(1)} lbs (avg ${e.rollingWeight.toFixed(1)} lbs) • Tanita BF ${e.bodyFat.toFixed(1)}%`
+          );
+          return `
+            <g class="chart-point cursor-pointer" data-tooltip-text="${infoHtml}">
+              <circle cx="${cx}" cy="${cyW}" r="10" fill="transparent" />
+              <circle cx="${cx}" cy="${cyW}" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5" />
+              ${showBf ? `<circle cx="${cx}" cy="${cyBF}" r="3.5" fill="#34d399" stroke="#0f172a" stroke-width="1.2" />` : ''}
+            </g>
+          `;
+        }).join('');
+
+        const latest = series[series.length - 1];
+
+        container.innerHTML = `
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2 text-xs">
+            <div class="flex flex-wrap items-center gap-3">
+              <span class="inline-flex items-center gap-1.5 text-sky-400 font-medium"><span class="w-2.5 h-2.5 rounded-full bg-sky-400"></span> Weight</span>
+              <span class="inline-flex items-center gap-1.5 text-indigo-300 font-medium"><span class="w-2.5 h-0.5 bg-indigo-400"></span> Rolling Avg</span>
+              ${showBf ? `<span class="inline-flex items-center gap-1.5 text-emerald-400 font-medium"><span class="w-2.5 h-2.5 rounded-full bg-emerald-400"></span> BF%</span>` : ''}
+            </div>
+            <span class="text-slate-400">Tap/hover points to inspect</span>
+          </div>
+          <div id="${containerId}-tooltip" class="mb-2 min-h-[34px]">
+            ${formatTooltipBox(`<strong>${formatDateShort(latest.date)}:</strong> ${latest.weight.toFixed(1)} lbs (avg ${latest.rollingWeight.toFixed(1)}) • <span class="text-emerald-400">${latest.bodyFat.toFixed(1)}% BF</span>`)}
+          </div>
+          <svg viewBox="0 0 ${width} ${height}" class="w-full h-auto overflow-visible select-none" role="img" aria-label="Body weight and body fat percentage chart">
+            ${goalBandHtml}
+            ${grid}
+            ${bfGoalMarker}
+            ${xTicks}
+            ${series.length > 1 ? `<polyline fill="none" stroke="rgba(56,189,248,0.45)" stroke-width="1.5" stroke-dasharray="3 2" points="${wRawCoords}" />` : ''}
+            ${series.length > 1 ? `<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${wRollCoords}" />` : ''}
+            ${showBf && series.length > 1 ? `<polyline fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" points="${bfCoords}" />` : ''}
+            ${pointsHtml}
+          </svg>
+        `;
+
+        bindChartTooltipInteractions(container, `${containerId}-tooltip`);
+      }
+
+      function bindChartTooltipInteractions(container, tooltipId) {
+        const tooltipEl = document.getElementById(tooltipId);
+        if (!container || !tooltipEl) return;
+
+        const updateFromEl = (pointEl) => {
+          if (!pointEl) return;
+          const raw = pointEl.getAttribute('data-tooltip-text');
+          if (!raw) return;
+          tooltipEl.innerHTML = formatTooltipBox(escapeHtml(raw));
+        };
+
+        container.querySelectorAll('.chart-point').forEach((pt) => {
+          pt.addEventListener('mouseenter', () => updateFromEl(pt));
+          pt.addEventListener('click', () => updateFromEl(pt));
+          pt.addEventListener('touchstart', () => updateFromEl(pt), { passive: true });
+        });
+      }
+
+      function renderTrendChart(containerId, entries) {
+        renderBodyWeightAndBfChart(containerId, entries);
+      }
+
+      function renderActiveCharts() {
+        if (uiState.activeTab === 'workouts') {
+          renderLiftProgressionChart('lift-progression-chart');
+        } else if (uiState.activeTab === 'nutrition') {
+          renderNutritionIntakeChart('nutrition-intake-chart');
+        } else if (uiState.activeTab === 'stats') {
+          renderBodyWeightAndBfChart('stats-trend-chart', computeBodyStatsSeries(uiState.statsChartRange));
+        }
+      }
+<!-- ... existing code ... -->
+      function renderWorkoutsTab() {
+        const sortedHistory = [...appState.workouts].sort((a, b) => b.date.localeCompare(a.date));
+        const presets = Array.isArray(appState.templates[uiState.selectedSplitDay]) ? appState.templates[uiState.selectedSplitDay] : [];
+        const muscleMap = computeMuscleVolumeMap(uiState.heatmapRange);
+        const exerciseOptions = getLoggedExerciseNames();
+        const activeLift = exerciseOptions.includes(uiState.selectedLiftExercise)
+          ? uiState.selectedLiftExercise
+          : (exerciseOptions[0] || '');
+
+        return `
+<!-- ... existing code ... -->
+            <!-- Interactive Lift Progression Over Time Chart -->
+            <section class="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-6 space-y-4">
+              <div class="flex flex-col gap-3">
+                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h2 class="text-lg sm:text-xl font-bold text-white">Lift Progression Over Time</h2>
+                    <p class="text-xs sm:text-sm text-slate-400">Track top working weight, estimated 1RM, or session volume across sessions</p>
+                  </div>
+                  <div class="grid grid-cols-4 sm:inline-flex gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 w-full sm:w-auto">
+                    ${['7d', '14d', '30d', 'all'].map((r) => `
+                      <button type="button" data-action="lift-range" data-range="${r}"
+                        class="px-2.5 py-1.5 rounded-lg text-xs font-semibold transition text-center whitespace-nowrap ${
+                          uiState.liftChartRange === r ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
+                        }">
+                        ${r}
+                      </button>
+                    `).join('')}
+                  </div>
+                </div>
+
+                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div class="flex-1 min-w-0">
+                    <label for="lift-exercise-select" class="sr-only">Select Exercise</label>
+                    <select id="lift-exercise-select"
+                      class="w-full sm:max-w-sm bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm font-medium text-white focus:outline-none focus:border-sky-500">
+                      ${exerciseOptions.length
+                        ? exerciseOptions.map((name) => `<option value="${escapeHtml(name)}" ${name === activeLift ? 'selected' : ''}>${escapeHtml(name)}</option>`).join('')
+                        : `<option value="">No logged lifts yet</option>`}
+                    </select>
+                  </div>
+
+                  <div class="grid grid-cols-3 sm:inline-flex gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 w-full sm:w-auto">
+                    ${[
+                      { id: 'topWeight', label: 'Top Wt' },
+                      { id: 'est1rm', label: 'Est. 1RM' },
+                      { id: 'volume', label: 'Volume' }
+                    ].map((m) => `
+                      <button type="button" data-action="lift-metric" data-metric="${m.id}"
+                        class="px-2.5 py-1.5 rounded-lg text-xs font-semibold transition text-center whitespace-nowrap ${
+                          uiState.liftChartMetric === m.id ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                        }">
+                        ${m.label}
+                      </button>
+                    `).join('')}
+                  </div>
+                </div>
+              </div>
+
+              <div id="lift-progression-chart"></div>
+            </section>
+
+            <!-- Heat Map Preview -->
+            ${renderBodyHeatMap(muscleMap)}
+<!-- ... existing code ... -->
+      function renderNutritionTab() {
+        const targetDate = uiState.mealDate || getTodayISO(0);
+        const dayMeals = getMealsForDate(targetDate);
+        const totals = sumMacros(dayMeals);
+
+        const calTarget = Number(appState.profile.calorieTarget) || 2150;
+        const proTarget = Number(appState.profile.proteinTarget) || 150;
+        const carbTarget = Number(appState.profile.carbsTarget) || 205;
+        const fatTarget = Number(appState.profile.fatTarget) || 68;
+
+        const calPct = Math.min(100, Math.round((totals.calories / calTarget) * 100));
+        const proPct = Math.min(100, Math.round((totals.protein / proTarget) * 100));
+        const carbPct = Math.min(100, Math.round((totals.carbs / carbTarget) * 100));
+        const fatPct = Math.min(100, Math.round((totals.fat / fatTarget) * 100));
+
+        const presets = getQuickMealPresets();
+        const recentMeals = [...appState.meals].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 12);
+
+        return `
+<!-- ... existing code ... -->
+              </div>
+            </section>
+
+            <!-- Caloric Intake & Protein Over Time Chart -->
+            <section class="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-6 space-y-4">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h2 class="text-lg sm:text-xl font-bold text-white">Caloric Intake &amp; Rolling Trend</h2>
+                  <p class="text-xs sm:text-sm text-slate-400">Compare daily calories and 7-day rolling average against your recomp target</p>
+                </div>
+                <div class="grid grid-cols-4 sm:inline-flex gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 w-full sm:w-auto">
+                  ${['7d', '14d', '30d', 'all'].map((r) => `
+                    <button type="button" data-action="nutrition-range" data-range="${r}"
+                      class="px-2.5 py-1.5 rounded-lg text-xs font-semibold transition text-center whitespace-nowrap ${
+                        uiState.nutritionChartRange === r ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
+                      }">
+                      ${r}
+                    </button>
+                  `).join('')}
+                </div>
+              </div>
+              <div id="nutrition-intake-chart"></div>
+            </section>
+
+            <!-- Log Meal + Quick Meal Presets -->
+<!-- ... existing code ... -->
+      function renderBodyStatsTab() {
+        const sorted = getSortedBodyStats();
+        const latest = getLatestBodyStat();
+        const avg4w = getFourWeekAverageStat();
+        const comp = calcComposition(latest.weight, latest.bodyFat);
+        const chartSeries = computeBodyStatsSeries(uiState.statsChartRange);
+
+        const targetBf = Number(appState.profile.targetBodyFat) || 12;
+        const bfDelta = +(Number(latest.bodyFat) - targetBf).toFixed(1);
+        const wMin = Number(appState.profile.targetWeightMin) || 155;
+        const wMax = Number(appState.profile.targetWeightMax) || 160;
+        const currW = Number(latest.weight) || 160;
+        const weightStatus = currW > wMax
+          ? `${+(currW - wMax).toFixed(1)} lbs above ${wMax} lb ceiling`
+          : currW < wMin
+            ? `${+(wMin - currW).toFixed(1)} lbs below ${wMin} lb floor`
+            : `Inside ${wMin}–${wMax} lb target zone`;
+
+        const reversed = [...sorted].reverse();
+
+        return `
+<!-- ... existing code ... -->
+              <div class="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-6 space-y-3">
+                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <h2 class="text-lg font-bold text-white">Body Weight &amp; Body Fat % Trend</h2>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button type="button" data-action="toggle-stats-bf"
+                      class="px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition whitespace-nowrap ${
+                        uiState.statsShowBodyFat
+                          ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/40'
+                          : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
+                      }">
+                      ${uiState.statsShowBodyFat ? 'BF% Overlay: On' : 'BF% Overlay: Off'}
+                    </button>
+                    <div class="grid grid-cols-4 sm:inline-flex gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                      ${['7d', '14d', '30d', 'all'].map((r) => `
+                        <button type="button" data-action="stats-range" data-range="${r}"
+                          class="px-2.5 py-1 rounded-lg text-xs font-semibold transition text-center whitespace-nowrap ${
+                            uiState.statsChartRange === r ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
+                          }">
+                          ${r}
+                        </button>
+                      `).join('')}
+                    </div>
+                  </div>
+                </div>
+                <div id="stats-trend-chart"></div>
+              </div>
+            </div>
+
+            <!-- Entries History -->
+<!-- ... existing code ... -->
+              <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                <button type="button" data-action="export-json"
+                  class="px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 transition whitespace-nowrap">
+                  Export JSON
+                </button>
+                <button type="button" data-action="import-json-trigger"
+                  class="px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition whitespace-nowrap">
+                  Import JSON
+                </button>
+                <input id="import-json-file" type="file" accept="application/json,.json" class="hidden" />
+                <button type="button" data-action="reset-sample-data"
+                  class="px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 transition whitespace-nowrap">
+                  Reset Sample Data
+                </button>
+                <button type="button" data-action="clear-all-data"
+                  class="px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-semibold bg-rose-950/60 hover:bg-rose-900/70 text-rose-300 border border-rose-500/30 transition whitespace-nowrap">
+                  Clear All Data
+                </button>
+              </div>
+            </div>
+          </header>
+
+          <!-- Main Content Container -->
+          <main class="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-5 pb-24 md:pb-10">
+            ${contentHtml}
+          </main>
+
+          <!-- Mobile Bottom Navigation -->
+          <nav class="md:hidden fixed bottom-0 inset-x-0 z-40 bg-slate-950/95 backdrop-blur-md border-t border-slate-800" aria-label="Mobile Navigation">
+            <div class="grid grid-cols-4 h-16">
+              ${tabs.map((t) => {
+                const active = uiState.activeTab === t.id;
+                return `
+                  <button type="button" data-action="switch-tab" data-tab="${t.id}"
+                    class="flex flex-col items-center justify-center gap-0.5 text-xs font-semibold transition ${
+                      active ? 'text-sky-400 bg-slate-900/70' : 'text-slate-400 hover:text-slate-200'
+                    }">
+                    <span>${t.short}</span>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </nav>
+        `;
+
+        renderActiveCharts();
+      }
+<!-- ... existing code ... -->
+        if (target.id === 'meal-date') {
+          uiState.mealDate = target.value || getTodayISO(0);
+          renderApp();
+        } else if (target.id === 'wk-date') {
+          uiState.workoutDate = target.value;
+        } else if (target.id === 'stat-date') {
+          uiState.statDate = target.value;
+        } else if (target.id === 'lift-exercise-select') {
+          uiState.selectedLiftExercise = target.value;
+          renderLiftProgressionChart('lift-progression-chart');
+        } else if (target.id === 'import-json-file') {
+          const file = target.files && target.files[0];
+          target.value = '';
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = () => {
+            const parsed = safeJsonParse(String(reader.result || ''), null);
+            if (!parsed || (!Array.isArray(parsed.workouts) && !Array.isArray(parsed.meals) && !Array.isArray(parsed.bodyStats))) {
+              showToast('Invalid RecompTracker JSON backup file.', 'error');
+              return;
+            }
+            appState = normalizeState({ ...parsed, isSeedData: false });
+            saveState(appState);
+            loadTemplateIntoDraft(uiState.selectedSplitDay);
+            renderApp();
+            showToast('Imported RecompTracker JSON backup.');
+          };
+          reader.onerror = () => showToast('Could not read selected file.', 'error');
+          reader.readAsText(file);
+        }
+      });
+
+      // Click delegation across the entire app
+      document.addEventListener('click', (e) => {
+        const el = e.target.closest('[data-action]');
+        if (!el) return;
+
+        const action = el.getAttribute('data-action');
+
+        if (action === 'switch-tab') {
+          const tab = el.getAttribute('data-tab');
+          if (tab) {
+            uiState.activeTab = tab;
+            renderApp();
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }
+          return;
+        }
+
+        if (action === 'heatmap-range') {
+          const range = el.getAttribute('data-range');
+          if (range) {
+            uiState.heatmapRange = range;
+            renderApp();
+          }
+          return;
+        }
+
+        if (action === 'heatmap-metric') {
+          const metric = el.getAttribute('data-metric');
+          if (metric) {
+            uiState.heatmapMetric = metric;
+            renderApp();
+          }
+          return;
+        }
+
+        if (action === 'lift-range') {
+          const range = el.getAttribute('data-range');
+          if (range) {
+            uiState.liftChartRange = range;
+            renderApp();
+          }
+          return;
+        }
+
+        if (action === 'lift-metric') {
+          const metric = el.getAttribute('data-metric');
+          if (metric) {
+            uiState.liftChartMetric = metric;
+            renderApp();
+          }
+          return;
+        }
+
+        if (action === 'nutrition-range') {
+          const range = el.getAttribute('data-range');
+          if (range) {
+            uiState.nutritionChartRange = range;
+            renderApp();
+          }
+          return;
+        }
+
+        if (action === 'stats-range') {
+          const range = el.getAttribute('data-range');
+          if (range) {
+            uiState.statsChartRange = range;
+            renderApp();
+          }
+          return;
+        }
+
+        if (action === 'toggle-stats-bf') {
+          uiState.statsShowBodyFat = !uiState.statsShowBodyFat;
+          renderApp();
+          return;
+        }
+
+        if (action === 'export-json') {
+          try {
+            const payload = JSON.stringify(appState, null, 2);
+            const blob = new Blob([payload], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = `recomptracker-backup-${getTodayISO(0)}.json`;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            showToast('Exported JSON backup.');
+          } catch (err) {
+            showToast('Unable to export JSON backup.', 'error');
+          }
+          return;
+        }
+
+        if (action === 'import-json-trigger') {
+          const fileInput = document.getElementById('import-json-file');
+          if (fileInput) fileInput.click();
+          return;
+        }
+<!-- ... existing code ... -->
+        if (action === 'clear-all-data') {
+          askConfirm({
+            title: 'Clear All Data',
+            message: 'Remove all logged workouts, meals, and body stats so you can start with a blank slate?',
+            confirmLabel: 'Clear All Data',
+            onConfirm: () => {
+              appState = {
+                ...getDefaultState(),
+                isSeedData: false,
+                workouts: [],
+                meals: [],
+                bodyStats: []
+              };
+              saveState(appState);
+              uiState.draftEntries = [];
+              renderApp();
+              showToast('All logs cleared.', 'info');
+            }
+          });
+        }
+      });
+
+      window.addEventListener('resize', () => {
+        renderActiveCharts();
+      });
+
+      function initRecompTracker() {
+<!-- ... existing code ... -->
